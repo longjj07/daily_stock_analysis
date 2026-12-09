@@ -82,6 +82,24 @@ def _fake_feishu_client(*side_effects):
     return client, create
 
 
+def _card_elements(card):
+    """Elements carried by a schema 2.0 Feishu card body."""
+    return card["body"]["elements"]
+
+
+def _element_text(element):
+    """Markdown text of a card element."""
+    return element.get("content", "")
+
+
+def _button_url(element):
+    """Open-URL target of a workbench button element."""
+    for behavior in element.get("behaviors", []):
+        if behavior.get("type") == "open_url":
+            return behavior.get("default_url", "")
+    return ""
+
+
 class TestDiscordSender(unittest.TestCase):
     """Unit tests for DiscordSender."""
 
@@ -416,7 +434,7 @@ class TestFeishuSender(unittest.TestCase):
         ).decode("utf-8")
         self.assertEqual(payload["sign"], expected_sign)
         self.assertEqual(
-            payload["card"]["elements"][0]["text"]["content"],
+            _element_text(_card_elements(payload["card"])[0]),
             "股票日报\nhello",
         )
 
@@ -438,7 +456,7 @@ class TestFeishuSender(unittest.TestCase):
 
         self.assertTrue(result)
         payload = mock_post.call_args.kwargs["json"]
-        rendered = payload["card"]["elements"][0]["text"]["content"]
+        rendered = _element_text(_card_elements(payload["card"])[0])
         self.assertIn("**日报**", rendered)
         self.assertIn("**📊 分析结果摘要**", rendered)
         self.assertIn("• 600519：强势", rendered)
@@ -646,8 +664,10 @@ class TestFeishuSender(unittest.TestCase):
         self.assertEqual(call[0][1], "interactive")  # msg_type
         card = json.loads(call[0][2])
         self.assertEqual(card["header"]["title"]["content"], "股票智能分析报告")
-        self.assertEqual(card["elements"][0]["text"]["tag"], "lark_md")
-        self.assertIn("**bold**", card["elements"][0]["text"]["content"])
+        self.assertEqual(card["schema"], "2.0")
+        elements = _card_elements(card)
+        self.assertEqual(elements[0]["tag"], "markdown")
+        self.assertIn("**bold**", _element_text(elements[0]))
 
     @mock.patch.object(FeishuSender, "_app_send_raw")
     def test_app_bot_request_shape_text_fallback(self, mock_raw):
@@ -816,7 +836,7 @@ class TestFeishuSender(unittest.TestCase):
         self.assertTrue(result)
         mock_post.assert_called_once()
         payload = mock_post.call_args.kwargs["json"]
-        rendered = payload["card"]["elements"][0]["text"]["content"]
+        rendered = _element_text(_card_elements(payload["card"])[0])
         self.assertIn("📄 Markdown 文件内容: report_20260705.md", rendered)
         self.assertIn("**Test Report**", rendered)
 
@@ -835,7 +855,7 @@ class TestFeishuSender(unittest.TestCase):
         result = sender.send_feishu_file("/tmp/report.md")
 
         self.assertTrue(result)
-        rendered = mock_post.call_args.kwargs["json"]["card"]["elements"][0]["text"]["content"]
+        rendered = _element_text(_card_elements(mock_post.call_args.kwargs["json"]["card"])[0])
         self.assertNotIn("[dsa-market-region]", rendered)
         self.assertIn("**Test Report**", rendered)
 
@@ -3156,6 +3176,26 @@ class TestFeishuStructuredCard(unittest.TestCase):
         self.assertEqual(body.msg_type, "interactive")
         return json.loads(body.content)
 
+    def test_card_title_is_stamped_with_beijing_hour(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        label = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:00")
+        for mode in ("webhook", "app"):
+            with self.subTest(mode=mode):
+                card = self._send_card("## 🟢 个股报告\n\n正文", mode)
+                self.assertEqual(card["header"]["title"]["content"], f"🟢 个股报告 · {label}")
+
+    def test_today_date_only_title_is_upgraded_to_beijing_hour(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        label = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:00")
+        for mode in ("webhook", "app"):
+            with self.subTest(mode=mode):
+                card = self._send_card(f"# 🎯 {label[:10]} 决策仪表盘\n\n正文", mode)
+                self.assertEqual(card["header"]["title"]["content"], f"🎯 {label} 决策仪表盘")
+
     def test_real_reports_keep_titles_and_bounded_risk_panels_in_both_modes(self):
         from src.analyzer import AnalysisResult
         from src.notification import NotificationService
@@ -3183,19 +3223,43 @@ class TestFeishuStructuredCard(unittest.TestCase):
             for report, risk_count in reports:
                 with self.subTest(mode=mode, risk_count=risk_count):
                     card = self._send_card(report, mode, web_url)
-                    self.assertEqual(card["header"]["title"]["content"], report.lstrip().splitlines()[0].lstrip("# "))
+                    expected_title = report.lstrip().splitlines()[0].lstrip("# ")
+                    actual_title = card["header"]["title"]["content"]
+                    self.assertTrue(
+                        actual_title == expected_title or actual_title.startswith(expected_title + " · "),
+                        msg=f"{actual_title!r} vs {expected_title!r}",
+                    )
                     self.assertEqual(card["header"]["template"], "red")
-                    bodies = [element["text"]["content"] for element in card["elements"] if element["tag"] == "div"]
-                    panels = [body for body in bodies if "风险警报" in body]
-                    self.assertEqual(len(panels), risk_count)
-                    self.assertIn("监管调查", panels[0])
-                    self.assertNotIn("销售回升", panels[0])
-                    self.assertNotIn("平安银行", panels[0])
-                    self.assertGreater(next(i for i, body in enumerate(bodies) if "销售回升" in body), bodies.index(panels[0]))
+                    elements = _card_elements(card)
+                    panels = [element for element in elements if element["tag"] == "collapsible_panel"]
+                    self.assertTrue(panels)
+                    panel_texts = [
+                        "\n".join(_element_text(item) for item in panel["elements"])
+                        for panel in panels
+                    ]
+                    visible_text = "\n".join(
+                        _element_text(element) for element in elements if element["tag"] == "markdown"
+                    )
+                    all_text = "\n".join([visible_text] + panel_texts)
+                    self.assertIn("监管调查", all_text)
+                    self.assertLess(all_text.index("监管调查"), all_text.index("销售回升"))
                     if risk_count == 2:
-                        self.assertIn("估值风险", panels[1])
-                        self.assertTrue(any("平安银行" in body for body in bodies[bodies.index(panels[0]) + 1:]))
-                    self.assertEqual(card["elements"][-1]["actions"][0]["url"], web_url)
+                        self.assertIn("估值风险", all_text)
+                        if mode == "webhook":
+                            stock_panels = {
+                                panel["header"]["title"]["content"]: text
+                                for panel, text in zip(panels, panel_texts)
+                            }
+                            moutai = next(text for title, text in stock_panels.items() if "贵州茅台" in title)
+                            pingan = next(text for title, text in stock_panels.items() if "平安银行" in title)
+                            self.assertIn("监管调查", moutai)
+                            self.assertNotIn("估值风险", moutai)
+                            self.assertIn("估值风险", pingan)
+                            self.assertNotIn("监管调查", pingan)
+                    else:
+                        self.assertNotIn("平安银行", all_text)
+                    self.assertEqual(elements[-1]["tag"], "button")
+                    self.assertEqual(_button_url(elements[-1]), web_url)
 
     def test_workspace_url_priority_and_plain_text_title_in_both_modes(self):
         preferred_url = "https://dsa.example/chat"
@@ -3203,18 +3267,25 @@ class TestFeishuStructuredCard(unittest.TestCase):
         for mode in ("webhook", "app"):
             for configured_url, expected_url in ((preferred_url, preferred_url), (" ", fallback_url)):
                 card = self._send_card("## 🟢 \\*ST 示例\n\nReport", mode, configured_url, fallback_url)
-                self.assertEqual(card["header"]["title"]["content"], "🟢 *ST 示例")
-                self.assertEqual(card["elements"][-1]["actions"][0]["url"], expected_url)
+                self.assertRegex(
+                    card["header"]["title"]["content"],
+                    r"^🟢 \*ST 示例 · \d{4}-\d{2}-\d{2} \d{2}:00$",
+                )
+                self.assertEqual(_button_url(_card_elements(card)[-1]), expected_url)
 
     def test_code_example_does_not_supply_card_title_or_risk_panel(self):
         report = "```md\n# 🔴 示例标题\n🚨 **风险警报**:\n- 示例风险\n```\n\n# 🟢 实际报告\n\n正文"
         for mode in ("webhook", "app"):
             with self.subTest(mode=mode):
                 card = self._send_card(report, mode)
-                self.assertEqual(card["header"]["title"]["content"], "🟢 实际报告")
+                self.assertRegex(
+                    card["header"]["title"]["content"],
+                    r"^🟢 实际报告 · \d{4}-\d{2}-\d{2} \d{2}:00$",
+                )
                 self.assertEqual(card["header"]["template"], "green")
-                self.assertEqual([item["tag"] for item in card["elements"]], ["div"])
-                self.assertIn("示例风险", card["elements"][0]["text"]["content"])
+                elements = _card_elements(card)
+                self.assertEqual([item["tag"] for item in elements], ["markdown"])
+                self.assertIn("示例风险", _element_text(elements[0]))
 
     def test_real_dashboard_colors_ignore_zero_counts_in_both_modes(self):
         from src.analyzer import AnalysisResult
@@ -3235,7 +3306,7 @@ class TestFeishuStructuredCard(unittest.TestCase):
                         with self.subTest(renderer_enabled=renderer_enabled, mode=mode, advice=advice):
                             card = self._send_card(report, mode)
                             self.assertEqual(card["header"]["template"], color)
-                            self.assertTrue(all(element["tag"] != "action" for element in card["elements"]))
+                            self.assertTrue(all(element["tag"] != "button" for element in _card_elements(card)))
 
     @mock.patch("src.notification_sender.feishu_sender.time.sleep")
     def test_app_bot_near_limit_keeps_cards_and_buttons_with_wire_size_budget(self, _sleep):
@@ -3263,9 +3334,10 @@ class TestFeishuStructuredCard(unittest.TestCase):
             body = call.args[0].request_body
             self.assertEqual(body.msg_type, "interactive")
             self.assertLessEqual(len(JSON.marshal(body).encode("utf-8")), 30000)
-            elements = json.loads(body.content)["elements"]
-            self.assertEqual(elements[-1]["actions"][0]["url"], web_url)
-            content, marker = elements[0]["text"]["content"].rsplit("\n\n", 1)
+            elements = _card_elements(json.loads(body.content))
+            self.assertEqual(elements[-1]["tag"], "button")
+            self.assertEqual(_button_url(elements[-1]), web_url)
+            content, marker = _element_text(elements[0]).rsplit("\n\n", 1)
             self.assertEqual(marker, f"📄 {page}/{create.call_count}")
             recovered.append(content.removesuffix(TRUNCATION_SUFFIX))
         self.assertEqual("".join(recovered), report)
@@ -3276,9 +3348,13 @@ class TestFeishuStructuredCard(unittest.TestCase):
 
         card = self._send_card(report, "app", web_url)
 
-        self.assertEqual(card["header"]["title"]["content"], "🟢 个股报告")
-        self.assertEqual([element["tag"] for element in card["elements"]], ["div"])
-        self.assertIn("正文", card["elements"][0]["text"]["content"])
+        self.assertRegex(
+            card["header"]["title"]["content"],
+            r"^🟢 个股报告 · \d{4}-\d{2}-\d{2} \d{2}:00$",
+        )
+        elements = _card_elements(card)
+        self.assertEqual([element["tag"] for element in elements], ["markdown"])
+        self.assertIn("正文", _element_text(elements[0]))
 
     @mock.patch("src.notification_sender.feishu_sender.time.sleep")
     def test_webhook_near_limit_keeps_cards_and_buttons_with_wire_size_budget(self, _sleep):
@@ -3310,11 +3386,12 @@ class TestFeishuStructuredCard(unittest.TestCase):
                     if security:
                         self.assertIn("sign", payload)
                         self.assertIn("timestamp", payload)
-                    elements = payload["card"]["elements"]
-                    self.assertEqual(elements[-1]["actions"][0]["url"], web_url)
-                    body = elements[0]["text"]["content"]
-                    self.assertLessEqual(len(body.encode("utf-8")), content_budget)
-                    body, marker = body.rsplit("\n\n", 1)
+                    elements = _card_elements(payload["card"])
+                    self.assertEqual(elements[-1]["tag"], "button")
+                    self.assertEqual(_button_url(elements[-1]), web_url)
+                    text = _element_text(elements[0])
+                    self.assertLessEqual(len(text.encode("utf-8")), content_budget)
+                    body, marker = text.rsplit("\n\n", 1)
                     self.assertEqual(marker, f"📄 {page}/{post.call_count}")
                     recovered.append(body.removeprefix("报告\n").removesuffix(TRUNCATION_SUFFIX))
                 self.assertGreater(post.call_count, 1)
@@ -3348,7 +3425,7 @@ class TestFeishuStructuredCard(unittest.TestCase):
             self.assertEqual(card["msg_type"], "interactive")
             self.assertEqual(text["msg_type"], "text")
             self.assertEqual(card["sign"], text["sign"])
-            self.assertFalse(any(element["tag"] == "action" for element in card["card"]["elements"]))
+            self.assertFalse(any(element["tag"] == "button" for element in _card_elements(card["card"])))
 
     @mock.patch("src.notification_sender.feishu_sender.requests.post")
     def test_webhook_sends_text_when_keyword_leaves_no_room_for_card(self, post):

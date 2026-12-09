@@ -11,9 +11,55 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from src.formatters import extract_market_review_summary_lines
+try:
+    from zoneinfo import ZoneInfo
+
+    _BEIJING_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - tzdata missing on some hosts
+    _BEIJING_TZ = timezone(timedelta(hours=8))
+
+from src.formatters import FENCED_CODE_BLOCK_RE, extract_market_review_summary_lines
+
+_DATE_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?")
+
+
+def _beijing_hour_label() -> str:
+    """Hour-precision Beijing timestamp used in card and fold titles."""
+    return datetime.now(_BEIJING_TZ).strftime("%Y-%m-%d %H:00")
+
+
+def _stamp_title(title: str) -> str:
+    """Stamp a card title with the Beijing hour, mirroring the Markdown card path."""
+    label = _beijing_hour_label()
+    text = str(title or "").strip()
+    if label in text:
+        return text
+    match = _DATE_TS_RE.search(text)
+    if match:
+        # Only rewrite a stamp for today; a historical report date stays as it is.
+        if match.group(0)[:10] != label[:10]:
+            return text
+        return text[:match.start()] + label + text[match.end():]
+    return f"{text} · {label}" if text else label
+
+
+def _panel_stamp(report_date: Any) -> str:
+    """Fold-title timestamp: Beijing hour for today, the report date otherwise."""
+    label = _beijing_hour_label()
+    match = _DATE_TS_RE.search(str(report_date or ""))
+    if not match:
+        return label
+    stamp = match.group(0)
+    if stamp[:10] == label[:10]:
+        return label
+    return stamp
+
+
+def _strip_date_prefix(text: str) -> str:
+    return re.sub(r"^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s*", "", text).strip()
 
 _ACTION_HEADER_TEMPLATE = {
     "buy": "green",
@@ -193,7 +239,29 @@ def _ui(lang: str) -> Dict[str, str]:
     }
 
 
-def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: bool = False) -> List[Dict[str, Any]]:
+def _target_panel(title: str, elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """One fold per target: the header only shows the target and time."""
+    return _collapsible_panel(title, elements, expanded=False)
+
+
+def _stock_fold_title(s: Any, stamp: str) -> str:
+    """Fold header for one stock: signal emoji, name (code), and time."""
+    emoji = str(getattr(s, "signal_emoji", "") or "").strip()
+    name = str(getattr(s, "name", "") or "").strip()
+    code = str(getattr(s, "code", "") or "").strip()
+    label = " ".join(
+        part for part in (emoji, f"{name} ({code})".strip() if name else code) if part
+    ).strip()
+    return f"{label} · {stamp}" if stamp else label
+
+
+def _build_stock_elements(
+    s: Any,
+    ui: Dict[str, str],
+    *,
+    show_stock_heading: bool = False,
+    nest_details: bool = True,
+) -> List[Dict[str, Any]]:
     elems: List[Dict[str, Any]] = []
 
     if show_stock_heading:
@@ -369,71 +437,101 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         detail_elems.append({"tag": "markdown", "content": "\n".join(meta_lines)})
 
     if detail_elems:
-        elems.append(_collapsible_panel(ui["details_panel"], detail_elems, expanded=False))
+        if nest_details:
+            elems.append(_collapsible_panel(ui["details_panel"], detail_elems, expanded=False))
+        else:
+            elems.extend(detail_elems)
 
     return elems
 
 
-def _build_market_review_elements(mv: Any, ui: Dict[str, str]) -> List[Dict[str, Any]]:
+def _breadth_elements(breadth: List[Any]) -> List[Dict[str, Any]]:
+    elems: List[Dict[str, Any]] = []
+    for i in range(0, len(breadth), 2):
+        pair = breadth[i:i + 2]
+        b_cells: List[Tuple[str, str]] = []
+        for m in pair:
+            m_tone = getattr(m, "tone", "neutral")
+            m_val = _esc_md(m.value)
+            val_s = (
+                f"<font color='red'>**{m_val}**</font>"
+                if m_tone == "up"
+                else (f"<font color='green'>**{m_val}**</font>" if m_tone == "down" else f"**{m_val}**")
+            )
+            b_cells.append((f"<font color='grey'>{_esc_md(m.label)}</font>\n{val_s}", "grey"))
+        elems.append(_column_set_row(b_cells))
+    return elems
+
+
+def _index_grid_element(indices: List[Any]) -> Optional[Dict[str, Any]]:
+    if not indices:
+        return None
+    idx_lines: List[str] = []
+    for idx in indices:
+        tone = getattr(idx, "tone", "neutral")
+        color = "red" if tone == "up" else ("green" if tone == "down" else "default")
+        chg_esc = _esc_md(idx.change_pct)
+        chg_s = (
+            f"<font color='{color}'>**{chg_esc}**</font>"
+            if (chg_esc and color != "default")
+            else f"**{chg_esc}**"
+        )
+        extras = " · ".join(
+            f"{_esc_md(m.label)} {_esc_md(m.value)}"
+            for m in (getattr(idx, "extras", ()) or ())
+            if m.value
+        )
+        line = f"**{_esc_md(idx.name)}**  `{_esc_md(idx.close)}`  {chg_s}"
+        if extras:
+            line += f"\n<font color='grey'>{extras}</font>"
+        idx_lines.append(line)
+    return {"tag": "markdown", "content": "\n\n".join(idx_lines)}
+
+
+def _board_grid_element(
+    leading: List[Any], lagging: List[Any], board_kind: str, ui: Dict[str, str]
+) -> Optional[Dict[str, Any]]:
+    if not leading and not lagging:
+        return None
+    kind = _esc_md(board_kind or "板块")
+    cells: List[Tuple[str, str]] = []
+    if leading:
+        l_txt = (
+            f"<text_tag color='red'>{ui['leading']}{kind}</text_tag>\n"
+            + "\n".join(f"• {_esc_md(b.name)}  <font color='red'>**{_esc_md(b.change_pct)}**</font>" for b in leading)
+        )
+        cells.append((l_txt, "grey"))
+    if lagging:
+        d_txt = (
+            f"<text_tag color='green'>{ui['lagging']}{kind}</text_tag>\n"
+            + "\n".join(f"• {_esc_md(b.name)}  <font color='green'>**{_esc_md(b.change_pct)}**</font>" for b in lagging)
+        )
+        cells.append((d_txt, "grey"))
+    return _column_set_row(cells)
+
+
+def _build_market_review_elements(
+    mv: Any,
+    ui: Dict[str, str],
+    *,
+    nest_summary: bool = True,
+) -> List[Dict[str, Any]]:
     elems: List[Dict[str, Any]] = []
 
     breadth = list(getattr(mv, "breadth", ()) or ())
-    if breadth:
-        for i in range(0, len(breadth), 2):
-            pair = breadth[i:i + 2]
-            b_cells: List[Tuple[str, str]] = []
-            for m in pair:
-                m_tone = getattr(m, "tone", "neutral")
-                m_val = _esc_md(m.value)
-                val_s = (
-                    f"<font color='red'>**{m_val}**</font>"
-                    if m_tone == "up"
-                    else (f"<font color='green'>**{m_val}**</font>" if m_tone == "down" else f"**{m_val}**")
-                )
-                b_cells.append((f"<font color='grey'>{_esc_md(m.label)}</font>\n{val_s}", "grey"))
-            elems.append(_column_set_row(b_cells))
+    elems.extend(_breadth_elements(breadth))
 
     indices = list(getattr(mv, "indices", ()) or ())
-    if indices:
-        idx_lines: List[str] = []
-        for idx in indices:
-            tone = getattr(idx, "tone", "neutral")
-            color = "red" if tone == "up" else ("green" if tone == "down" else "default")
-            chg_esc = _esc_md(idx.change_pct)
-            chg_s = (
-                f"<font color='{color}'>**{chg_esc}**</font>"
-                if (chg_esc and color != "default")
-                else f"**{chg_esc}**"
-            )
-            extras = " · ".join(
-                f"{_esc_md(m.label)} {_esc_md(m.value)}"
-                for m in (getattr(idx, "extras", ()) or ())
-                if m.value
-            )
-            line = f"**{_esc_md(idx.name)}**  `{_esc_md(idx.close)}`  {chg_s}"
-            if extras:
-                line += f"\n<font color='grey'>{extras}</font>"
-            idx_lines.append(line)
-        elems.append({"tag": "markdown", "content": "\n\n".join(idx_lines)})
+    index_grid = _index_grid_element(indices)
+    if index_grid is not None:
+        elems.append(index_grid)
 
     leading = list(getattr(mv, "leading_boards", ()) or ())
     lagging = list(getattr(mv, "lagging_boards", ()) or ())
     board_kind = _esc_md(getattr(mv, "board_kind_label", "") or "板块")
-    if leading or lagging:
-        cells: List[Tuple[str, str]] = []
-        if leading:
-            l_txt = (
-                f"<text_tag color='red'>{ui['leading']}{board_kind}</text_tag>\n"
-                + "\n".join(f"• {_esc_md(b.name)}  <font color='red'>**{_esc_md(b.change_pct)}**</font>" for b in leading)
-            )
-            cells.append((l_txt, "grey"))
-        if lagging:
-            d_txt = (
-                f"<text_tag color='green'>{ui['lagging']}{board_kind}</text_tag>\n"
-                + "\n".join(f"• {_esc_md(b.name)}  <font color='green'>**{_esc_md(b.change_pct)}**</font>" for b in lagging)
-            )
-            cells.append((d_txt, "grey"))
-        elems.append(_column_set_row(cells))
+    board_grid = _board_grid_element(leading, lagging, board_kind, ui)
+    if board_grid is not None:
+        elems.append(board_grid)
 
     summary_lines = extract_market_review_summary_lines(
         getattr(mv, "summary_markdown", "") or "",
@@ -444,13 +542,124 @@ def _build_market_review_elements(mv: Any, ui: Dict[str, str]) -> List[Dict[str,
         structured_boards=leading + lagging,
     )
     if summary_lines:
-        elems.append(_collapsible_panel(
-            ui["market_details_panel"],
-            [{"tag": "markdown", "content": "\n".join(_esc_md(ln) for ln in summary_lines)}],
-            expanded=False,
-        ))
+        summary_element = {
+            "tag": "markdown",
+            "content": "\n".join(_esc_md(ln) for ln in summary_lines),
+        }
+        if nest_summary:
+            elems.append(_collapsible_panel(
+                ui["market_details_panel"],
+                [summary_element],
+                expanded=False,
+            ))
+        else:
+            elems.append(summary_element)
 
     return elems
+
+
+_MARKET_H1_RE = re.compile(r"^#\s+(.+?)\s*$")
+_MARKET_RECAP_SUFFIX_RE = re.compile(r"(?:大盘复盘|Market Recap)\s*$")
+
+
+def _split_market_review_segments(markdown_text: str) -> List[Tuple[str, str]]:
+    """Split a multi-market recap into one (market label, body) pair per market."""
+    if not markdown_text:
+        return []
+    lines = markdown_text.split("\n")
+    masked = FENCED_CODE_BLOCK_RE.sub(
+        lambda match: "\n" * match[0].count("\n"), markdown_text
+    ).split("\n")
+    starts: List[Tuple[int, str]] = []
+    for i, line in enumerate(masked):
+        match = _MARKET_H1_RE.match(line)
+        if not match:
+            continue
+        label = match[1].strip()
+        if "🎯" in label or not _MARKET_RECAP_SUFFIX_RE.search(label):
+            continue
+        starts.append((i, label))
+    if len(starts) < 2:
+        return []
+
+    bounds = [start for start, _ in starts[1:]] + [len(lines)]
+    segments: List[Tuple[str, str]] = []
+    for (start, label), end in zip(starts, bounds):
+        body_lines = lines[start + 1:end]
+        while body_lines:
+            tail = body_lines[-1].strip()
+            if tail in {"", "---"} or tail.startswith(("> 以下为下一市场", "> Next market recap")):
+                body_lines.pop()
+            else:
+                break
+        while body_lines and re.match(r"^#{1,6}\s+", body_lines[0]) and _MARKET_RECAP_SUFFIX_RE.search(body_lines[0]):
+            body_lines.pop(0)
+        body = "\n".join(body_lines).strip()
+        if body:
+            segments.append((label, body))
+    return segments
+
+
+def _market_review_folds(mv: Any, ui: Dict[str, str], stamp: str) -> List[Dict[str, Any]]:
+    """One fold per market (or a single fold for a single-market review).
+
+    Each fold carries that market's structured index grid plus the CN
+    breadth/board grids; summary tables already covered by those grids are
+    omitted so nothing is duplicated, while uncovered tables stay lossless.
+    """
+    summary = str(getattr(mv, "summary_markdown", "") or "")
+    segments = _split_market_review_segments(summary)
+    if segments:
+        all_indices = list(getattr(mv, "indices", ()) or ())
+        leading = list(getattr(mv, "leading_boards", ()) or ())
+        lagging = list(getattr(mv, "lagging_boards", ()) or ())
+        boards = leading + lagging
+        board_names = [b.name for b in boards if getattr(b, "name", "")]
+        board_owner = next(
+            (i for i, (_, body) in enumerate(segments) if any(n in body for n in board_names)),
+            0,
+        )
+        panels: List[Dict[str, Any]] = []
+        for i, (label, body) in enumerate(segments):
+            seg_indices = [
+                idx for idx in all_indices
+                if getattr(idx, "name", "") and idx.name in body
+            ]
+            include_boards = bool(boards) and i == board_owner
+            lines = [
+                line for line in extract_market_review_summary_lines(
+                    body,
+                    skip_title=label,
+                    has_structured_indices=bool(seg_indices),
+                    has_structured_boards=include_boards,
+                    structured_indices=seg_indices,
+                    structured_boards=boards,
+                )
+                if not line.startswith("[dsa-market-region]")
+            ]
+            elems: List[Dict[str, Any]] = []
+            if i == 0:
+                elems.extend(_breadth_elements(list(getattr(mv, "breadth", ()) or ())))
+            index_grid = _index_grid_element(seg_indices)
+            if index_grid is not None:
+                elems.append(index_grid)
+            if include_boards:
+                board_grid = _board_grid_element(
+                    leading, lagging, getattr(mv, "board_kind_label", "") or "板块", ui
+                )
+                if board_grid is not None:
+                    elems.append(board_grid)
+            if lines:
+                elems.append({"tag": "markdown", "content": "\n".join(_esc_md(ln) for ln in lines)})
+            if not elems:
+                continue
+            panels.append(_target_panel(f"{label} · {stamp}", elems))
+        if panels:
+            return panels
+
+    elements = _build_market_review_elements(mv, ui, nest_summary=False)
+    target = _strip_date_prefix(str(getattr(mv, "title", "") or "")) or "大盘复盘"
+    return [_target_panel(f"{target} · {stamp}", elements)]
 
 
 def _wrap_card_v2(
@@ -587,9 +796,8 @@ def _paginate_card_losslessly(
     if size_fn(single) <= max_card_bytes:
         return [single]
 
-    # Expand collapsible panels so all details paginate cleanly into continuation cards
-    flat_elems = _flatten_card_elements(elements)
-    # Worst-case wrapper overhead (continuation suffix + footer + web_url)
+    # Normalize elements that exceed a page budget. Whole target folds are kept
+    # intact whenever they fit on a page; only an oversized fold is expanded.
     sample_title = f"{title[:90]} (99/99)"
 
     def _fits_page(page_elems: List[Dict[str, Any]], *, include_tail: bool = True) -> bool:
@@ -606,14 +814,18 @@ def _paginate_card_losslessly(
         )
         return size_fn(probe) <= max_card_bytes
 
-    # Normalize any individual element that itself exceeds a page budget
     atomic_elems: List[Dict[str, Any]] = []
-    for el in flat_elems:
+    for el in elements:
         if _fits_page([el], include_tail=True):
             atomic_elems.append(el)
-        else:
+            continue
+        expanded = _flatten_card_elements([el]) if el.get("tag") == "collapsible_panel" else [el]
+        for sub in expanded:
+            if _fits_page([sub], include_tail=True):
+                atomic_elems.append(sub)
+                continue
             split_els = _split_oversized_markdown_element(
-                el, fits=lambda xs: _fits_page(xs, include_tail=True)
+                sub, fits=lambda xs: _fits_page(xs, include_tail=True)
             )
             if not split_els:
                 return None
@@ -736,11 +948,13 @@ def build_feishu_cards_v2(
     ]
     footer = " · ".join(footer_parts)
 
+    stamp = _panel_stamp(getattr(viewmodel, "report_date", ""))
+
     if not is_dashboard:
-        elems = _build_market_review_elements(viewmodel, ui)
+        elems = _market_review_folds(viewmodel, ui, stamp)
         paged = _paginate_card_losslessly(
-            title=getattr(viewmodel, "title", "大盘复盘"),
-            subtitle=getattr(viewmodel, "report_date", ""),
+            title=_stamp_title(getattr(viewmodel, "title", "大盘复盘")),
+            subtitle="",
             template="blue",
             tags=[(getattr(viewmodel, "board_kind_label", "") or "大盘", "blue")],
             elements=elems,
@@ -758,12 +972,13 @@ def build_feishu_cards_v2(
     cards: List[Dict[str, Any]] = []
 
     if market_review is not None:
+        mv_stamp = _panel_stamp(getattr(market_review, "report_date", ""))
         mv_pages = _paginate_card_losslessly(
-            title=getattr(market_review, "title", "大盘复盘"),
-            subtitle=getattr(market_review, "report_date", ""),
+            title=_stamp_title(getattr(market_review, "title", "大盘复盘")),
+            subtitle="",
             template="blue",
             tags=[(getattr(market_review, "board_kind_label", "") or "大盘", "blue")],
-            elements=_build_market_review_elements(market_review, ui),
+            elements=_market_review_folds(market_review, ui, mv_stamp),
             web_url="" if stocks else web_url,
             web_cta_label=ui["open_web"],
             footer="" if stocks else footer,
@@ -791,7 +1006,7 @@ def build_feishu_cards_v2(
             "green" if getattr(viewmodel, "buy_count", 0) else "orange"
         )
         summary_pages = _paginate_card_losslessly(
-            title=getattr(viewmodel, "title", "决策日报"),
+            title=_stamp_title(getattr(viewmodel, "title", "决策日报")),
             subtitle=getattr(viewmodel, "report_date", ""),
             template=tmpl,
             tags=_dashboard_header_tags(viewmodel, ui),
@@ -818,18 +1033,22 @@ def build_feishu_cards_v2(
             tags.append((f"{ui['pos_prefix']} {s.position_size}", "wathet"))
         subtitle = " · ".join(
             p for p in (
-                getattr(viewmodel, "report_date", ""),
                 f"{s.current_price} {s.change_pct}".strip(),
                 s.trend_prediction,
             )
             if p
         )
         single_pages = _paginate_card_losslessly(
-            title=f"{s.name} ({s.code})",
+            title=_stamp_title(f"{s.name} ({s.code})"),
             subtitle=subtitle,
             template=tmpl,
             tags=tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=[
+                _target_panel(
+                    _stock_fold_title(s, stamp),
+                    _build_stock_elements(s, ui, show_stock_heading=False, nest_details=False),
+                )
+            ],
             web_url=web_url,
             web_cta_label=ui["open_web"],
             footer=footer,
@@ -843,17 +1062,19 @@ def build_feishu_cards_v2(
         return cards
 
     # Multi-stock dashboard: try combined single card first; split per stock if over byte budget.
-    combined_elems: List[Dict[str, Any]] = []
-    for idx, s in enumerate(stocks):
-        if idx > 0:
-            combined_elems.append({"tag": "hr"})
-        combined_elems.extend(_build_stock_elements(s, ui, show_stock_heading=True))
+    combined_elems: List[Dict[str, Any]] = [
+        _target_panel(
+            _stock_fold_title(s, stamp),
+            _build_stock_elements(s, ui, show_stock_heading=False, nest_details=False),
+        )
+        for s in stocks
+    ]
 
     tmpl = "red" if (getattr(viewmodel, "sell_count", 0) or getattr(viewmodel, "alert_count", 0)) else (
         "green" if getattr(viewmodel, "buy_count", 0) else "orange"
     )
     combined_card = _wrap_card_v2(
-        title=getattr(viewmodel, "title", "决策日报"),
+        title=_stamp_title(getattr(viewmodel, "title", "决策日报")),
         subtitle=getattr(viewmodel, "report_date", ""),
         template=tmpl,
         tags=_dashboard_header_tags(viewmodel, ui),
@@ -877,11 +1098,16 @@ def build_feishu_cards_v2(
         if s.position_size:
             s_tags.append((f"{ui['pos_prefix']} {s.position_size}", "wathet"))
         per_pages = _paginate_card_losslessly(
-            title=f"{s.name} ({s.code}) · {idx}/{total}",
-            subtitle=f"{getattr(viewmodel, 'report_date', '')} · {s.current_price} {s.change_pct}".strip(" ·"),
+            title=_stamp_title(f"{s.name} ({s.code}) · {idx}/{total}"),
+            subtitle=f"{s.current_price} {s.change_pct}".strip(),
             template=s_tmpl,
             tags=s_tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=[
+                _target_panel(
+                    _stock_fold_title(s, stamp),
+                    _build_stock_elements(s, ui, show_stock_heading=False, nest_details=False),
+                )
+            ],
             web_url=web_url if idx == total else "",
             web_cta_label=ui["open_web"],
             footer=footer if idx == total else "",

@@ -665,7 +665,7 @@ class DataFetcherManager:
     _DAILY_MARKET_FETCHER_SUPPORT = {
         "EfinanceFetcher": {"cn"},
         "TencentFetcher": {"cn"},
-        "AkshareFetcher": {"cn", "hk"},
+        "AkshareFetcher": {"cn", "hk", "us"},
         "TushareFetcher": {"cn", "hk"},
         "TickPlusFetcher": {"cn"},
         "TickFlowFetcher": {"cn"},
@@ -2122,9 +2122,9 @@ class DataFetcherManager:
                 # 指数始终 YFinance 首选（Longbridge 不提供指数K线）
                 source_order = ["YfinanceFetcher", "FinnhubFetcher"]
             elif prefer_lb:
-                source_order = ["LongbridgeFetcher", "FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher"]
+                source_order = ["LongbridgeFetcher", "FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher", "AkshareFetcher"]
             else:
-                source_order = ["FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher", "LongbridgeFetcher"]
+                source_order = ["FinnhubFetcher", "AlphaVantageFetcher", "YfinanceFetcher", "LongbridgeFetcher", "AkshareFetcher"]
             # Futu(OpenD) 只在已配置 endpoint 时进入美股日 K 链路，且不占用锚定首位：
             # 它的位置由 FUTU_PRIORITY(默认 2) 与其它源的数值优先级共同决定，
             # 未配置 OpenD 的存量用户(如仅 Longbridge+YFinance)链路完全不变。
@@ -2134,6 +2134,11 @@ class DataFetcherManager:
             # 单项调整(如 YFINANCE_PRIORITY=0)即时生效;指数/Longbridge preferred 的锚定首选不被普通优先级覆盖
             pin_first = bool(is_us_index or prefer_lb)
             source_order = self._order_us_sources_by_priority(source_order, pin_first=pin_first)
+            # Akshare(Sina) is a last-resort US fallback; keep it behind Yahoo
+            # regardless of its higher A-share priority.
+            if "AkshareFetcher" in source_order:
+                source_order.remove("AkshareFetcher")
+                source_order.append("AkshareFetcher")
             market_label = "美股指数" if is_us_index else "美股"
             log_market_label = "US index" if is_us_index else "US"
 

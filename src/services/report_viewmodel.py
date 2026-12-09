@@ -14,8 +14,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _BEIJING_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - tzdata missing on some hosts
+    _BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_now() -> datetime:
+    """Reference clock for report timestamps (always Beijing time)."""
+    return datetime.now(_BEIJING_TZ)
 
 from src.report_language import (
     get_chip_unavailable_reason,
@@ -725,11 +737,11 @@ def build_dashboard_viewmodel(
     ))
     buy_count = sum(1 for s in stocks if s.decision_bucket == "buy")
     sell_count = sum(1 for s in stocks if s.decision_bucket == "sell")
-    date_text = report_date or datetime.now().strftime("%Y-%m-%d")
+    date_text = report_date or _beijing_now().strftime("%Y-%m-%d")
     title_key = "report_title"
     return DashboardReportViewModel(
         report_date=date_text,
-        generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        generated_at=_beijing_now().strftime("%Y-%m-%d %H:00"),
         report_language=lang,
         title=f"{date_text} {labels.get(title_key, '')}".strip(),
         single_stock=len(stocks) == 1,
@@ -841,7 +853,7 @@ def build_market_review_viewmodel(
     leading = _board_movers(top_concepts if use_concepts else getattr(overview, "top_sectors", None))
     lagging = _board_movers(bottom_concepts if use_concepts else getattr(overview, "bottom_sectors", None))
 
-    date_text = _text(getattr(overview, "date", "")) or datetime.now().strftime("%Y-%m-%d")
+    date_text = _text(getattr(overview, "date", "")) or _beijing_now().strftime("%Y-%m-%d")
     return MarketReviewViewModel(
         report_date=date_text,
         report_language=lang,

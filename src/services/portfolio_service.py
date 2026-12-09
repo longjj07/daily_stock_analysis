@@ -640,6 +640,11 @@ class PortfolioService:
 
         accounts_payload: List[Dict[str, Any]] = []
         aggregate_currency = AGGREGATE_CURRENCY
+        base_currencies = {self._normalize_currency(account.base_currency) for account in account_rows}
+        if len(base_currencies) == 1:
+            # All aggregated accounts share one base currency; report totals in it
+            # instead of converting everything to CNY.
+            aggregate_currency = base_currencies.pop()
         aggregate = {
             "total_cash": 0.0,
             "total_market_value": 0.0,

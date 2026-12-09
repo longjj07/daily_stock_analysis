@@ -1615,10 +1615,10 @@ def run_full_analysis(
             if feishu_doc.is_configured() and (results or market_report):
                 logger.info("Creating Feishu cloud doc...")
 
-                # 1. 准备标题 "01-01 13:01大盘复盘"
+                # 1. 准备标题 "2026-12-07 13:00 大盘复盘"（北京时间，精确到小时）
                 tz_cn = timezone(timedelta(hours=8))
                 now = datetime.now(tz_cn)
-                doc_title = f"{now.strftime('%Y-%m-%d %H:%M')} 大盘复盘"
+                doc_title = f"{now.strftime('%Y-%m-%d %H:00')} 大盘复盘"
 
                 # 2. 准备内容 (拼接个股分析和大盘复盘)
                 full_content = ""
@@ -1642,7 +1642,7 @@ def run_full_analysis(
                     # 可选：将文档链接也推送到群里
                     if not args.no_notify:
                         pipeline.notifier.send(
-                            f"[{now.strftime('%Y-%m-%d %H:%M')}] 复盘文档创建成功: {doc_url}",
+                            f"[{now.strftime('%Y-%m-%d %H:00')}] 复盘文档创建成功: {doc_url}",
                             route_type="report",
                         )
 

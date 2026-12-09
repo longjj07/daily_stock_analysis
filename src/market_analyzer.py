@@ -21,6 +21,20 @@ from typing import Optional, Dict, Any, List, Tuple, Callable
 
 import pandas as pd
 
+try:
+    from zoneinfo import ZoneInfo
+
+    _BEIJING_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - tzdata missing on some hosts
+    from datetime import timezone, timedelta
+
+    _BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_now() -> datetime:
+    return datetime.now(_BEIJING_TZ)
+
+
 from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import get_config
 from src.report_language import normalize_report_language
@@ -2781,7 +2795,7 @@ Market conditions can change quickly. The data above is for reference only and d
 {self._get_strategy_markdown_block(template_language)}
 
 ---
-*Review Time: {datetime.now().strftime('%H:%M')}*
+*Review Time: {_beijing_now().strftime('%H:%M')}*
 """
             return report
 
@@ -2845,7 +2859,7 @@ Market conditions can change quickly. The data above is for reference only and d
 - 市场有风险，投资需谨慎。以上数据仅供参考，不构成投资建议。
 
 ---
-*复盘时间: {datetime.now().strftime('%H:%M')}*
+*复盘时间: {_beijing_now().strftime('%H:%M')}*
 """
     
     def _run_daily_review_parts(

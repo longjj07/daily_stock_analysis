@@ -19,11 +19,19 @@ import tempfile
 import threading
 import time
 import uuid as uuid_mod
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import requests
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _BEIJING_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - tzdata missing on some hosts
+    _BEIJING_TZ = timezone(timedelta(hours=8))
 
 from src.config import Config
 from src.formatters import (
@@ -41,6 +49,23 @@ from src.services.feishu_card_builder import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CARD_TITLE_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?")
+
+
+def _append_beijing_hour(title: str) -> str:
+    """Stamp a card title with the Beijing hour, replacing today's date-only stamp."""
+    now = datetime.now(_BEIJING_TZ)
+    label = now.strftime("%Y-%m-%d %H:00")
+    if label in title:
+        return title
+    match = _CARD_TITLE_TS_RE.search(title)
+    if match:
+        # Only rewrite a stamp for today; a historical report date stays as it is.
+        if match.group(0)[:10] != now.strftime("%Y-%m-%d"):
+            return title
+        return _CARD_TITLE_TS_RE.sub(label, title, count=1)
+    return f"{title} · {label}"
 
 # ---------------------------------------------------------------------------
 # lark-oapi SDK availability (lazy-loaded on first App Bot use)
@@ -205,6 +230,10 @@ _WEBHOOK_MAX_REQUEST_BYTES = 20_000
 _CardPayload = TypeVar("_CardPayload")
 _CARD_HEADING = re.compile(r"^#{1,6}\s+(.+)")
 _CARD_COUNTS = re.compile(r"([🟢🟡🔴])\s*(?:[^:：🟢🟡🔴]+[:：]\s*)?(\d+)(?=\s|$)")
+_CARD_SUMMARY_ITEM = re.compile(
+    r"^\s*[🟢🟡🔴⚪🟠💚]\s*\*\*(?P<name>[^*]+?)\*\*\s*[:：]\s*(?P<info>.+?)\s*$",
+    re.MULTILINE,
+)
 _SIGNAL_MARKERS = {"🔴": "red", "🟢": "green", "💚": "green", "🟡": "orange", "⚪": "orange", "🟠": "orange"}
 _RISK_HEADINGS = {"风险", "风险提示"} | {
     get_report_labels(language)["risk_alerts_label"].casefold()
@@ -296,12 +325,30 @@ class FeishuSender:
     def _infer_card_header(cls, content: str) -> tuple[str, str]:
         """Infer Feishu card title and header template color from report markdown."""
         title = "股票智能分析报告"
+        has_content_title = False
         lines = [line.strip() for line in cls._card_metadata_lines(content)]
-        for line in lines:
-            heading = _CARD_HEADING.match(line)
-            if heading:
-                title = heading[1].replace("**", "").replace(r"\*", "*")[:60]
-                break
+        target_line = next((line for line in lines[:8] if "🎯" in line), "")
+        if target_line:
+            title = re.sub(r"^#+\s*", "", target_line).replace("**", "").replace(r"\*", "*")[:60]
+            has_content_title = True
+        else:
+            for line in lines:
+                heading = _CARD_HEADING.match(line)
+                if heading:
+                    title = heading[1].replace("**", "").replace(r"\*", "*")[:60]
+                    has_content_title = True
+                    break
+
+        if not re.search(r"\d{4}-\d{2}-\d{2}", title):
+            for line in lines:
+                match = re.match(r"^#{2,3}\s+(\d{4}-\d{2}-\d{2})\b", line)
+                if match:
+                    title = f"{title} · {match[1]}"
+                    has_content_title = True
+                    break
+
+        if has_content_title:
+            title = _append_beijing_hour(title)
 
         if any(cls._is_risk_heading(line) for line in lines) or "异动告警" in title:
             return title, "red"
@@ -370,6 +417,198 @@ class FeishuSender:
         sections.append("\n".join(lines[start:]).strip())
         return [section for section in sections if section] or [""]
 
+    @staticmethod
+    def _normalize_section_key(text: str) -> str:
+        return re.sub(r"\s+", "", text).casefold()
+
+    @classmethod
+    def _section_panel_title(
+        cls,
+        heading: str,
+        body: str,
+        summary_map: dict[str, str],
+    ) -> str:
+        """Panel title: heading plus the one-line summary shown on the card."""
+        key = cls._normalize_section_key(heading)
+        for name, info in summary_map.items():
+            if name and name in key:
+                info_text = " · ".join(part.strip() for part in info.split("|") if part.strip())
+                if info_text:
+                    return f"{heading}｜{info_text}"
+                break
+
+        summary = ""
+        for raw_line in body.split("\n"):
+            stripped = raw_line.strip().lstrip("> ").strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith("|")
+                or stripped.startswith(("---", "──", "[dsa-market-region]"))
+            ):
+                continue
+            summary = re.sub(r"[*`#]+", "", stripped).strip()
+            summary = re.sub(r"^(?:[-•+*]|\d+\.)\s+", "", summary).strip()
+            if summary:
+                break
+        if not summary:
+            return heading
+        if len(summary) > 48:
+            summary = summary[:48].rstrip() + "…"
+        return f"{heading}｜{summary}"
+
+    @classmethod
+    def _fold_title(cls, target: str, body: str = "") -> str:
+        """Fold header: only the target and its Beijing-hour timestamp."""
+        label = re.sub(r"^#+\s*", "", target).strip()
+        label = label.replace("**", "").replace(r"\*", "*").strip()
+
+        heading_stamp = ""
+        match = re.match(r"^(\d{4}-\d{2}-\d{2})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s*(.*)$", label)
+        if match:
+            heading_stamp = match.group(1)
+            label = match.group(2).strip() or label
+
+        stamp = heading_stamp
+        if not stamp and body:
+            first_match = ""
+            for line in cls._card_metadata_lines(body):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not stripped.startswith((">", "#")):
+                    continue
+                match = _CARD_TITLE_TS_RE.search(stripped)
+                if not match:
+                    continue
+                if ":" in match.group(0):
+                    first_match = match.group(0)
+                    break
+                first_match = first_match or match.group(0)
+            stamp = first_match
+
+        title = f"{label} · {stamp}" if stamp else label
+        return _append_beijing_hour(title)
+
+    @classmethod
+    def _card_sections(cls, content: str) -> tuple[str, list[tuple[str, str]]]:
+        """Split raw report markdown into a visible preamble and foldable panels."""
+        lines = content.split("\n")
+        metadata = cls._card_metadata_lines(content)
+
+        market_starts: list[tuple[int, str]] = []
+        for i, line in enumerate(metadata):
+            match = re.match(r"^#\s+(.+?)\s*$", line)
+            if not match:
+                continue
+            label = match[1].strip()
+            if "🎯" in label:
+                continue
+            if re.search(r"(?:大盘复盘|Market Recap)\s*$", label):
+                market_starts.append((i, label))
+        if len(market_starts) >= 2:
+            first = market_starts[0][0]
+            preamble = "\n".join(
+                line for i, line in enumerate(lines[:first])
+                if not re.match(r"^#\s+", metadata[i])
+            ).strip()
+            bounds = [start for start, _ in market_starts[1:]] + [len(lines)]
+            sections = []
+            for (start, label), end in zip(market_starts, bounds):
+                body_lines = lines[start + 1:end]
+                while body_lines:
+                    tail = body_lines[-1].strip()
+                    if tail in {"", "---"} or tail.startswith(("> 以下为下一市场", "> Next market recap")):
+                        body_lines.pop()
+                    else:
+                        break
+                body = "\n".join(body_lines).strip()
+                if body:
+                    sections.append((cls._fold_title(label, body), body))
+            return preamble, sections
+
+        h2 = [i for i, line in enumerate(metadata) if re.match(r"^##\s+", line)]
+        h3 = [i for i, line in enumerate(metadata) if re.match(r"^###\s+", line)]
+        if len(h2) >= 2:
+            starts = h2
+        elif len(h3) >= 2:
+            starts = h3
+        else:
+            return content, []
+
+        first = starts[0]
+        preamble = "\n".join(
+            line for i, line in enumerate(lines[:first])
+            if not re.match(r"^#\s+", metadata[i])
+        ).strip()
+
+        bounds = starts[1:] + [len(lines)]
+        raw_sections: list[list[str]] = []
+        for start, end in zip(starts, bounds):
+            heading = re.sub(r"^#{2,3}\s+", "", lines[start]).strip()
+            body = "\n".join(lines[start + 1:end]).strip()
+            if heading:
+                raw_sections.append([heading, body])
+
+        # A leading "分析结果摘要" block is the report index: keep it visible.
+        if raw_sections and _CARD_SUMMARY_ITEM.search(raw_sections[0][1]):
+            heading, body = raw_sections.pop(0)
+            preamble = "\n\n".join(part for part in (preamble, f"## {heading}", body) if part).strip()
+
+        summary_map: dict[str, str] = {}
+        for match in _CARD_SUMMARY_ITEM.finditer(content):
+            name = cls._normalize_section_key(match["name"])
+            if name:
+                summary_map[name] = match["info"]
+
+        sections = []
+        for heading, body in raw_sections:
+            if not body:
+                continue
+            if re.search(r"\([^()]+\)\s*$", heading):
+                title = cls._fold_title(heading, body)
+            else:
+                title = cls._section_panel_title(heading, body, summary_map)
+            sections.append((title, body))
+        return preamble, sections
+
+    @staticmethod
+    def _collapsible_panel(title: str, body: str) -> dict:
+        return {
+            "tag": "collapsible_panel",
+            "expanded": False,
+            "header": {
+                "title": {"tag": "markdown", "content": f"**{title}**"},
+                "vertical_align": "center",
+                "icon": {
+                    "tag": "standard_icon",
+                    "token": "down-small-ccm_outlined",
+                    "size": "16px 16px",
+                },
+                "icon_position": "right",
+                "icon_expanded_angle": -180,
+            },
+            "elements": [{"tag": "markdown", "content": body}],
+        }
+
+    @classmethod
+    def _workbench_button(cls, target_url: str) -> dict:
+        return {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "打开 Web 工作台追问"},
+            "type": "primary",
+            "width": "default",
+            "behaviors": [
+                {
+                    "type": "open_url",
+                    "default_url": target_url,
+                    "pc_url": target_url,
+                    "ios_url": target_url,
+                    "android_url": target_url,
+                }
+            ],
+        }
+
     def _build_card_body(
         self,
         content: str,
@@ -379,42 +618,136 @@ class FeishuSender:
     ) -> dict:
         """Build a Feishu interactive-card body (without the ``msg_type`` wrapper)."""
         title, template = header or self._infer_card_header(content)
+        sections = self._split_risk_sections(content)
         elements: list[dict] = []
-        for section in self._split_risk_sections(content):
-            if elements:
-                elements.append({"tag": "hr"})
+
+        if sections:
             elements.append(
                 {
-                    "tag": "div",
-                    "text": {"tag": "lark_md", "content": section},
+                    "tag": "markdown",
+                    "content": sections[0],
                 }
+            )
+
+        collapsed_sections = sections[1:]
+        if collapsed_sections:
+            elements.append(
+                self._collapsible_panel(
+                    title,
+                    "\n\n---\n\n".join(collapsed_sections),
+                )
             )
 
         target_url = (web_url if web_url is not None else getattr(self, "_web_url", "")) or ""
         if self._is_web_url(target_url):
-            elements.append({"tag": "hr"})
-            elements.append(
-                {
-                    "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "打开 Web 工作台追问"},
-                            "type": "primary",
-                            "url": target_url,
-                        }
-                    ],
-                }
-            )
+            elements.append(self._workbench_button(target_url))
 
         return {
+            "schema": "2.0",
             "config": {"wide_screen_mode": True},
             "header": {
                 "title": {"tag": "plain_text", "content": title},
                 "template": template,
             },
-            "elements": elements,
+            "body": {"elements": elements},
         }
+
+    def _build_rich_card(
+        self,
+        title: str,
+        template: str,
+        preamble: str,
+        sections: list[tuple[str, str]],
+        web_url: str,
+    ) -> dict:
+        """Card whose body is one collapsible panel per report section."""
+        elements: list[dict] = []
+        if preamble:
+            elements.append({"tag": "markdown", "content": preamble})
+        for section_title, section_body in sections:
+            elements.append(self._collapsible_panel(section_title, section_body))
+        if self._is_web_url(web_url):
+            elements.append(self._workbench_button(web_url))
+        return {
+            "schema": "2.0",
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": template,
+            },
+            "body": {"elements": elements},
+        }
+
+    def _build_rich_card_pages(
+        self,
+        preamble: str,
+        sections: list[tuple[str, str]],
+        header: Tuple[str, str],
+        web_url: str,
+        content_budget: int,
+        payload_factory: Callable[[dict], _CardPayload],
+        request_bytes: Callable[[_CardPayload], int],
+        request_limit: int,
+    ) -> list[Tuple[str, _CardPayload]]:
+        """Paginate section panels across cards without splitting a panel."""
+        title, template = header
+        keyword_prefix = self._get_keyword_prefix()
+        formatted_preamble = format_feishu_markdown(preamble) if preamble.strip() else ""
+        formatted_sections = [
+            (section_title, format_feishu_markdown(body))
+            for section_title, body in sections
+            if body.strip()
+        ]
+
+        def build_page(
+            page_preamble: str,
+            page_sections: list[tuple[str, str]],
+            with_prefix: bool,
+        ) -> tuple[str, _CardPayload, int]:
+            current_preamble = page_preamble
+            current_sections = list(page_sections)
+            if with_prefix and keyword_prefix:
+                if current_preamble:
+                    current_preamble = keyword_prefix + current_preamble
+                elif current_sections:
+                    first_title, first_body = current_sections[0]
+                    current_sections[0] = (first_title, keyword_prefix + first_body)
+            card = self._build_rich_card(
+                title, template, current_preamble, current_sections, web_url
+            )
+            payload = payload_factory(card)
+            text = "\n\n".join(
+                [current_preamble]
+                + [f"**{section_title}**\n{section_body}" for section_title, section_body in current_sections]
+            ).strip()
+            content_bytes = len(current_preamble.encode("utf-8")) + sum(
+                len(section_body.encode("utf-8")) for _, section_body in current_sections
+            )
+            return text, payload, content_bytes
+
+        def fits(page_preamble: str, page_sections: list[tuple[str, str]], with_prefix: bool) -> bool:
+            _, payload, content_bytes = build_page(page_preamble, page_sections, with_prefix)
+            return content_bytes <= content_budget and request_bytes(payload) <= request_limit
+
+        pages: list[Tuple[str, _CardPayload]] = []
+        current_preamble = formatted_preamble
+        current_sections: list[tuple[str, str]] = []
+        for section in formatted_sections:
+            if fits(current_preamble, current_sections + [section], True):
+                current_sections.append(section)
+                continue
+            if current_preamble or current_sections:
+                text, payload, _ = build_page(current_preamble, current_sections, True)
+                pages.append((text, payload))
+                current_preamble = ""
+                current_sections = []
+            if not fits("", [section], True):
+                raise ValueError("单条请求的可用字节数不足以发送报告分节")
+            current_sections.append(section)
+        if current_preamble or current_sections:
+            text, payload, _ = build_page(current_preamble, current_sections, True)
+            pages.append((text, payload))
+        return pages
 
     # ------------------------------------------------------------------
     # Webhook helpers (unchanged legacy path)
@@ -577,12 +910,31 @@ class FeishuSender:
         formatted = format_feishu_markdown(content)
         web_url = self._web_url
 
+        preamble, sections = self._card_sections(content)
+
         def build_card(chunk: str) -> str:
             return json.dumps(self._build_card_body(chunk, web_url=web_url, header=header), ensure_ascii=False)
 
+        content_budget = self._feishu_max_bytes
+
         def build_pages() -> list[tuple[str, str]]:
+            if sections:
+                def payload_factory(card: dict) -> str:
+                    payload = json.dumps(card, ensure_ascii=False)
+                    return payload
+
+                return self._build_rich_card_pages(
+                    preamble,
+                    sections,
+                    header,
+                    web_url,
+                    content_budget,
+                    payload_factory,
+                    self._app_card_request_bytes,
+                    _APP_MAX_REQUEST_BYTES,
+                )
             return self._build_card_pages(
-                formatted, build_card, self._feishu_max_bytes, self._app_card_request_bytes, _APP_MAX_REQUEST_BYTES,
+                formatted, build_card, content_budget, self._app_card_request_bytes, _APP_MAX_REQUEST_BYTES,
             )
 
         try:
@@ -1084,11 +1436,34 @@ class FeishuSender:
                 **sample_security_fields,
             }
 
+        preamble, sections = self._card_sections(content)
+
+        def build_pages() -> list[Tuple[str, Optional[Dict[str, Any]]]]:
+            if sections:
+                def payload_factory(card: dict) -> Dict[str, Any]:
+                    return {
+                        "msg_type": "interactive",
+                        "card": card,
+                        **sample_security_fields,
+                    }
+
+                return self._build_rich_card_pages(
+                    preamble,
+                    sections,
+                    header,
+                    web_url,
+                    content_budget,
+                    payload_factory,
+                    self._webhook_payload_bytes,
+                    _WEBHOOK_MAX_REQUEST_BYTES,
+                )
+            return self._build_card_pages(
+                formatted_content, build_payload, content_budget, self._webhook_payload_bytes, _WEBHOOK_MAX_REQUEST_BYTES,
+            )
+
         try:
             try:
-                pages = self._build_card_pages(
-                    formatted_content, build_payload, content_budget, self._webhook_payload_bytes, _WEBHOOK_MAX_REQUEST_BYTES,
-                )
+                pages = build_pages()
             except ValueError:
                 if not web_url:
                     raise
@@ -1096,9 +1471,7 @@ class FeishuSender:
                     "Feishu Webhook card pagination budget insufficient, retrying without workbench button"
                 )
                 web_url = ""
-                pages = self._build_card_pages(
-                    formatted_content, build_payload, content_budget, self._webhook_payload_bytes, _WEBHOOK_MAX_REQUEST_BYTES,
-                )
+                pages = build_pages()
         except ValueError as e:
             # A long keyword can fit in a text request but leave no room for a card.
             text_payload = self._build_webhook_text_payload(formatted_content, sample_security_fields)

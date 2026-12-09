@@ -349,7 +349,14 @@ def render(
     Returns:
         Rendered string, or None on error (caller should fallback).
     """
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        beijing_tz = ZoneInfo("Asia/Shanghai")
+    except Exception:  # pragma: no cover - tzdata missing on some hosts
+        beijing_tz = timezone(timedelta(hours=8))
 
     try:
         from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -358,7 +365,7 @@ def render(
         return None
 
     if report_date is None:
-        report_date = datetime.now().strftime("%Y-%m-%d")
+        report_date = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:00")
 
     if not isinstance(platform, str) or not _VALID_PLATFORM_RE.fullmatch(platform):
         logger.debug("Invalid report template platform: %r", platform)
@@ -431,7 +438,7 @@ def render(
                 models_used.append(model)
         models_used = list(dict.fromkeys(models_used))
 
-    report_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    report_timestamp = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
 
     def failed_checks(checklist: List[str]) -> List[str]:
         return flagged_checklist_items(checklist)

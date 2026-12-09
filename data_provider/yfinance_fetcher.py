@@ -17,6 +17,7 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 import csv
 import logging
 import math
+import re
 from datetime import date, datetime, timedelta
 from io import StringIO
 from typing import Optional, List, Dict, Any
@@ -370,9 +371,19 @@ class YfinanceFetcher(BaseFetcher):
         if hist.empty:
             return None
         today_row = hist.iloc[-1]
-        prev_row = hist.iloc[-2] if len(hist) > 1 else today_row
         price = float(today_row['Close'])
-        prev_close = float(prev_row['Close'])
+        if len(hist) > 1:
+            prev_close = float(hist.iloc[-2]['Close'])
+        else:
+            # 部分指数（如恒生科技 HSTECH.HK）Yahoo 历史只有当天一根日线，
+            # 但 fast_info 仍提供昨收，否则涨跌幅会恒为 0。
+            prev_close = 0.0
+            try:
+                prev_close = float(ticker.fast_info['previous_close'] or 0)
+            except Exception:
+                prev_close = 0.0
+            if prev_close <= 0:
+                prev_close = price
         change = price - prev_close
         change_pct = (change / prev_close) * 100 if prev_close else 0
         high = float(today_row['High'])
@@ -473,12 +484,21 @@ class YfinanceFetcher(BaseFetcher):
                 except Exception as e:
                     logger.warning(f"[Yfinance] Failed to fetch US index {name}: {e}")
 
-            if results:
-                logger.info(f"[Yfinance] Fetched {len(results)} US index quotes")
-                return results
-
         except Exception as e:
             logger.error(f"[Yfinance] Failed to fetch US index quotes: {e}")
+
+        fetched_codes = {item.get('code') for item in results}
+        for code in us_indices:
+            if code in fetched_codes:
+                continue
+            item = self._get_us_index_quote_from_sina(code)
+            if item:
+                results.append(item)
+                logger.info(f"[Sina] Fetched US index {item['name']} fallback quote")
+
+        if results:
+            logger.info(f"[Yfinance] Fetched {len(results)} US index quotes")
+            return results
 
         return None
 
@@ -753,6 +773,146 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"[Stooq] Failed to parse US stock {symbol} quote: {exc}")
             return None
 
+    def _get_us_stock_quote_from_sina(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
+        """Sina US quote fallback used when Yahoo is rate limited and Stooq is unavailable."""
+        symbol = stock_code.strip().upper()
+        url = f"https://hq.sinajs.cn/list=gb_{symbol.lower()}"
+        request = Request(
+            url,
+            headers={
+                "Referer": "https://finance.sina.com.cn",
+                "User-Agent": "Mozilla/5.0 (compatible; DSA/1.0; +https://github.com/ZhuLinsen/daily_stock_analysis)",
+            },
+        )
+        try:
+            with urlopen(request, timeout=15) as response:
+                payload = response.read().decode("gbk", "ignore").strip()
+        except (HTTPError, URLError, TimeoutError) as exc:
+            logger.warning(f"[Sina] Failed to fetch US stock {symbol} realtime quote: {exc}")
+            return None
+
+        match = re.search(r'="([^"]*)"', payload)
+        if not match or not match.group(1):
+            logger.warning(f"[Sina] No quote data available for {symbol}")
+            return None
+        fields = match.group(1).split(",")
+        if len(fields) < 27:
+            logger.warning(f"[Sina] Unexpected US quote payload for {symbol}")
+            return None
+
+        price = _safe_float(fields[1])
+        if price is None or price <= 0:
+            return None
+        change_pct = _safe_float(fields[2])
+        change_amount = _safe_float(fields[4])
+        open_price = _safe_float(fields[5])
+        high = _safe_float(fields[6])
+        low = _safe_float(fields[7])
+        volume = _safe_float(fields[10])
+        total_mv = _safe_float(fields[12])
+        pe_ratio = _safe_float(fields[13])
+        prev_close = _safe_float(fields[26])
+        if prev_close is None and change_amount is not None:
+            prev_close = price - change_amount
+        amplitude = None
+        if prev_close and high is not None and low is not None:
+            amplitude = round(((high - low) / prev_close) * 100, 2)
+
+        quote = UnifiedRealtimeQuote(
+            code=symbol,
+            name=fields[0].strip() or lookup_static_stock_name(symbol, STOCK_NAME_MAP) or "",
+            source=RealtimeSource.SINA,
+            market="us",
+            currency="USD",
+            data_quality="ok",
+            price=price,
+            change_pct=round(change_pct, 2) if change_pct is not None else None,
+            change_amount=round(change_amount, 4) if change_amount is not None else None,
+            volume=int(volume) if volume is not None else None,
+            amplitude=amplitude,
+            open_price=open_price,
+            high=high,
+            low=low,
+            pre_close=prev_close,
+            pe_ratio=pe_ratio,
+            total_mv=total_mv,
+        )
+        logger.info(f"[Sina] Fetched US stock {symbol} fallback quote: price={price}")
+        return quote
+
+    def _get_us_index_quote_from_sina(self, code: str) -> Optional[Dict[str, Any]]:
+        """Sina US index quote fallback for SPX/IXIC/DJI (no OHLC in this endpoint)."""
+        sina_map = {
+            "SPX": ("int_sp500", "标普500指数"),
+            "IXIC": ("int_nasdaq", "纳斯达克综合指数"),
+            "DJI": ("int_dji", "道琼斯工业指数"),
+        }
+        entry = sina_map.get(code)
+        if entry is None:
+            return None
+        sina_symbol, name = entry
+        url = f"https://hq.sinajs.cn/list={sina_symbol}"
+        request = Request(
+            url,
+            headers={
+                "Referer": "https://finance.sina.com.cn",
+                "User-Agent": "Mozilla/5.0 (compatible; DSA/1.0; +https://github.com/ZhuLinsen/daily_stock_analysis)",
+            },
+        )
+        try:
+            with urlopen(request, timeout=15) as response:
+                payload = response.read().decode("gbk", "ignore").strip()
+        except (HTTPError, URLError, TimeoutError) as exc:
+            logger.warning(f"[Sina] Failed to fetch US index {name}: {exc}")
+            return None
+
+        match = re.search(r'="([^"]*)"', payload)
+        if not match or not match.group(1):
+            return None
+        fields = match.group(1).split(",")
+        if len(fields) < 4:
+            return None
+        current = _safe_float(fields[1])
+        change = _safe_float(fields[2])
+        change_pct = _safe_float(fields[3])
+        if current is None or current <= 0:
+            return None
+        return {
+            "code": code,
+            "name": name,
+            "current": current,
+            "change": change or 0.0,
+            "change_pct": change_pct or 0.0,
+            "open": 0.0,
+            "high": 0.0,
+            "low": 0.0,
+            "prev_close": current - change if change is not None else current,
+            "volume": 0.0,
+            "amount": 0.0,
+            "amplitude": 0.0,
+        }
+
+    def _get_us_index_quote_from_sina_unified(
+        self, user_code: str, index_name: str
+    ) -> Optional[UnifiedRealtimeQuote]:
+        """Wrap the Sina US index dict as a UnifiedRealtimeQuote for the realtime route."""
+        item = self._get_us_index_quote_from_sina(user_code.strip().upper())
+        if item is None:
+            return None
+        return UnifiedRealtimeQuote(
+            code=user_code,
+            name=index_name or item["name"],
+            source=RealtimeSource.SINA,
+            market="us",
+            currency="USD",
+            data_quality="partial",
+            missing_fields=["open", "high", "low", "volume", "amount"],
+            price=item["current"],
+            change_pct=item["change_pct"],
+            change_amount=item["change"],
+            pre_close=item["prev_close"],
+        )
+
     def _get_us_index_realtime_quote(
         self,
         user_code: str,
@@ -877,11 +1037,14 @@ class YfinanceFetcher(BaseFetcher):
         # 美股指数：使用映射（SPX -> ^GSPC）
         yf_symbol, index_name = get_us_index_yf_symbol(stock_code)
         if yf_symbol:
-            return self._get_us_index_realtime_quote(
+            quote = self._get_us_index_realtime_quote(
                 user_code=stock_code.strip().upper(),
                 yf_symbol=yf_symbol,
                 index_name=index_name,
             )
+            if quote is not None and quote.has_basic_data():
+                return quote
+            return self._get_us_index_quote_from_sina_unified(stock_code, index_name)
 
         # 仅处理美股、港股或 JP/KR/TW suffix-only 股票
         if not (
@@ -927,8 +1090,11 @@ class YfinanceFetcher(BaseFetcher):
                 hist = ticker.history(period='2d', auto_adjust=False)
                 if hist.empty:
                     if is_us_symbol:
-                        logger.warning(f"[Yfinance] Unable to fetch data for {symbol}, trying Stooq fallback")
-                        return self._get_us_stock_quote_from_stooq(quote_code)
+                        logger.warning(f"[Yfinance] Unable to fetch data for {symbol}, trying Stooq/Sina fallback")
+                        quote = self._get_us_stock_quote_from_stooq(quote_code)
+                        if quote is not None:
+                            return quote
+                        return self._get_us_stock_quote_from_sina(quote_code)
                     logger.warning(f"[Yfinance] Unable to fetch data for {symbol}")
                     return None
 
@@ -1062,15 +1228,23 @@ class YfinanceFetcher(BaseFetcher):
                 quote_date=quote_date,
             )
 
+            if is_us_symbol and not quote.has_basic_data():
+                fallback_quote = self._get_us_stock_quote_from_sina(quote_code)
+                if fallback_quote is not None:
+                    return fallback_quote
+
             logger.info(f"[Yfinance] Fetched {symbol} realtime quote: price={price}")
             return quote
 
         except Exception as e:
             if self._is_us_stock(stock_code):
                 logger.warning(
-                    f"[Yfinance] Failed to fetch US stock {stock_code} realtime quote: {e}, trying Stooq fallback"
+                    f"[Yfinance] Failed to fetch US stock {stock_code} realtime quote: {e}, trying Stooq/Sina fallback"
                 )
-                return self._get_us_stock_quote_from_stooq(stock_code)
+                quote = self._get_us_stock_quote_from_stooq(stock_code)
+                if quote is not None:
+                    return quote
+                return self._get_us_stock_quote_from_sina(stock_code)
             logger.warning(f"[Yfinance] Failed to fetch {stock_code} realtime quote: {e}")
             return None
 

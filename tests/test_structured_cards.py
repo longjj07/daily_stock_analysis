@@ -6,7 +6,7 @@ Covers:
    `src/services/email_card_renderer.py` + `EmailSender.send_to_email(viewmodel=...)`).
 2. Feishu Card JSON 2.0 (`src/services/feishu_card_builder.py` +
    `FeishuSender.send_to_feishu(viewmodel=...)`, including wire-size budgeting
-   and automatic fallback to Card 1.0 on API rejection).
+   and the markdown-card / plain-text fallback chain on API rejection).
 3. Telegram HTML (`src/services/telegram_html_renderer.py` +
    `TelegramSender.send_to_telegram(viewmodel=...)`, including 4096 UTF-16
    budgeting, `<blockquote expandable>`, and entity-error plain-text fallback).
@@ -388,12 +388,16 @@ def test_feishu_card_v2_schema_elements_and_wire_budget():
         body_str = json.dumps(card["body"], ensure_ascii=False)
         assert "[DSA]" in body_str
 
-    # Check market review card uses real board_kind_label ("题材") and collapsible_panel
+    # Check market review card folds everything under one target panel using
+    # the real board_kind_label ("题材"); structured grids live inside the fold.
     mv_card = cards[0]
     mv_str = json.dumps(mv_card, ensure_ascii=False)
     assert "领涨题材" in mv_str
-    assert any(el.get("tag") == "column_set" for el in mv_card["body"]["elements"])
-    assert any(el.get("tag") == "collapsible_panel" for el in mv_card["body"]["elements"])
+    mv_panels = [el for el in mv_card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
+    assert mv_panels
+    mv_panel_str = json.dumps(mv_panels, ensure_ascii=False)
+    assert "column_set" in mv_panel_str
+    assert "大盘复盘" in mv_panel_str
 
     # Check stock card has column_set sniper grid + red stop-loss + collapsible_panel with financials
     stock_str = json.dumps(cards[1:], ensure_ascii=False)
@@ -435,10 +439,11 @@ def test_feishu_sender_webhook_v2_and_auto_fallback_to_v1_on_api_error():
     assert len(posted) == 1
     assert posted[0]["card"]["schema"] == "2.0"
 
-    # Case B: Webhook rejects Card 2.0 -> automatically falls back to Card 1.0!
+    # Case B: Webhook rejects Card 2.0 -> markdown-card fallback is also
+    # schema 2.0 in this fork, so delivery finally succeeds via plain text.
     posted_fb = []
 
-    def _reject_v2_accept_v1(url, json=None, **kwargs):
+    def _reject_v2(url, json=None, **kwargs):
         posted_fb.append(json)
         resp = MagicMock(status_code=200)
         if json and isinstance(json.get("card"), dict) and json["card"].get("schema") == "2.0":
@@ -447,12 +452,13 @@ def test_feishu_sender_webhook_v2_and_auto_fallback_to_v1_on_api_error():
             resp.json.return_value = {"code": 0}
         return resp
 
-    with patch("src.notification_sender.feishu_sender.requests.post", side_effect=_reject_v2_accept_v1):
+    with patch("src.notification_sender.feishu_sender.requests.post", side_effect=_reject_v2):
         assert sender.send_to_feishu("# 决策日报\n\n永鼎股份 买入", viewmodel=vm) is True
 
-    assert len(posted_fb) == 2
+    assert len(posted_fb) == 3
     assert posted_fb[0]["card"]["schema"] == "2.0"
-    assert "schema" not in posted_fb[1]["card"]  # Card 1.0 fallback succeeded!
+    assert posted_fb[1]["card"]["schema"] == "2.0"  # markdown card is schema 2.0 too
+    assert posted_fb[2]["msg_type"] == "text"       # final plain-text fallback succeeded
 
 
 def test_feishu_sender_app_bot_v2_and_auto_fallback_to_v1_on_rejection():
@@ -477,7 +483,8 @@ def test_feishu_sender_app_bot_v2_and_auto_fallback_to_v1_on_rejection():
     def _fake_app_send_raw(client, msg_type, content_json):
         sent_payloads.append((msg_type, content_json))
         parsed = json.loads(content_json)
-        # Reject Card 2.0 on first call, accept Card 1.0 fallback
+        # Reject Card 2.0; the markdown fallback card is also 2.0 here, so the
+        # text payload is what finally gets accepted.
         return parsed.get("schema") != "2.0"
 
     with patch.object(sender, "_ensure_app_client", return_value=object()), \
@@ -494,9 +501,10 @@ def test_feishu_sender_app_bot_v2_and_auto_fallback_to_v1_on_rejection():
          patch.object(sender, "_app_send_raw", side_effect=_fake_app_send_raw):
         assert sender.send_to_feishu("# 决策日报\n\n永鼎股份 买入", viewmodel=vm) is True
 
-    assert len(sent_payloads) == 2
+    assert len(sent_payloads) == 3
     assert json.loads(sent_payloads[0][1])["schema"] == "2.0"
-    assert "schema" not in json.loads(sent_payloads[1][1])
+    assert json.loads(sent_payloads[1][1])["schema"] == "2.0"
+    assert sent_payloads[2][0] == "text"
 
 
 def test_email_card_html_single_stock_summary_only_and_five_stock_budget():
@@ -630,11 +638,11 @@ def test_feishu_webhook_timeout_does_not_duplicate_and_second_card_rejection_pre
          patch("src.notification_sender.feishu_sender.time.sleep"):
         assert sender.send_to_feishu("# full fallback", viewmodel=multi_vm) is True
 
-    # Expected: card 1 (v2, ok) -> card 2 (v2, rejected) -> card 2 fallback (v1, ok)
+    # Expected: card 1 (v2, ok) -> card 2 (v2, rejected) -> card 2 fallback card (2.0 in this fork, ok)
     assert len(multi_calls) == 3
     assert multi_calls[0]["card"]["schema"] == "2.0"
     assert multi_calls[1]["card"]["schema"] == "2.0"
-    assert "schema" not in multi_calls[2]["card"]
+    assert multi_calls[2]["card"]["schema"] == "2.0"
     # Card 1 (market review "上证指数") must NOT be resent in card 2's fallback!
     card2_fallback_str = json.dumps(multi_calls[2]["card"], ensure_ascii=False)
     assert "上证指数" not in card2_fallback_str
