@@ -18,7 +18,7 @@ description: 调用 daily_stock_analysis API 做股票分析。当用户说「�
 ## 工作流程
 
 1. 提取股票代码：A股 6 位（`600519`）、港股 `hk00700`、美股 `AAPL`、台股 `.TW` / `.TWO`。只有中文名时先提示用户给代码，或使用常见映射（茅台 → `600519`）。
-2. 需要完整分析时 POST `{DSA_BASE_URL}/api/v1/analysis/analyze`。**Routine 或预计超过 Bot HTTP 超时的分析，从一开始用异步**，不要先同步再改发异步：同步超时后服务端 `_handle_sync_analysis` 仍会继续跑且不进 `TaskQueue`，再发 `async_mode: true` 会绕过队列去重，重复计费和推送。
+2. 需要完整分析时 POST `{DSA_BASE_URL}/api/v1/analysis/analyze`。**Routine 或预计超过 Bot HTTP 超时的分析，从一开始用异步**，不要先同步再改发异步：客户端 HTTP 超时通常短于服务端同步时限（`PER_STOCK_TIMEOUT_SECONDS`，默认 300 秒），超时后本次同步分析仍会继续运行到服务端时限，且不进 `TaskQueue`，再发 `async_mode: true` 会绕过队列去重，重复计费和推送。服务端自身超时则返回 504 `analysis_timeout` 并取消本次分析。
 
 ```json
 {
@@ -31,7 +31,7 @@ description: 调用 daily_stock_analysis API 做股票分析。当用户说「�
 
 返回 202 + `task_id` 后轮询 `GET {DSA_BASE_URL}/api/v1/analysis/status/{task_id}`，直到 `status: completed`。完成报告在 `result.report`，不要读响应根上的 `report`。
 
-仅当 Bot HTTP 超时 ≥300 秒、且用户在等单次同步结果时，才用 `async_mode: false`。同步超时后不要改发异步重跑；先查询该股是否已有进行中任务（409 / status），或读最新 DecisionSignal。
+仅当 Bot HTTP 超时 ≥300 秒、且用户在等单次同步结果时，才用 `async_mode: false`。客户端超时后不要改发异步重跑；先查询该股是否已有进行中任务（409 / status），或读最新 DecisionSignal。服务端同步时限（`PER_STOCK_TIMEOUT_SECONDS`）到达时返回 504 `analysis_timeout`，此时本次分析已被取消。
 
 3. 只需最新建议、不要重跑分析时：`GET {DSA_BASE_URL}/api/v1/decision-signals/latest/{stock_code}`。
 4. 大盘复盘：`POST {DSA_BASE_URL}/api/v1/analysis/market-review`，对话内查看须显式传 `"send_notification": false`（默认 `true`；不读个股的 `notify`）。固定返回 202 + `task_id`，不是复盘正文。轮询同一条 status 接口，完成后读顶层 `market_review_report` 或 `market_review_payload`（不在 `result.report`）。

@@ -547,6 +547,18 @@ function buildParsedApiError(error: unknown, activeLanguage: UiLanguage): Parsed
     });
   }
 
+  if (errorCode === 'analysis_timeout') {
+    return createParsedApiError({
+      title: isEnglish ? 'Analysis Timed Out' : '分析超时',
+      message: isEnglish
+        ? 'The synchronous analysis exceeded the server time limit before finishing. Submit it as an async task instead.'
+        : '同步分析超过服务端时限仍未完成，请改用异步模式提交分析任务。',
+      rawMessage,
+      status,
+      category: 'upstream_timeout',
+    });
+  }
+
   if (includesAny(matchText, ['timeout', 'timed out', 'read timeout', 'connect timeout']) || code === 'ECONNABORTED') {
     return createParsedApiError({
       title: isEnglish ? 'Upstream Request Timed Out' : '连接上游服务超时',

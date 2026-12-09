@@ -73,6 +73,7 @@ describe('systemConfigApi', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/v1/system/config/llm/test-channel',
       expect.not.objectContaining({ capability_checks: expect.anything() }),
+      { timeout: 35_000 },
     );
   });
 
@@ -89,6 +90,39 @@ describe('systemConfigApi', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/v1/system/config/llm/test-channel',
       expect.objectContaining({ capability_checks: ['json', 'stream'] }),
+      { timeout: 55_000 },
+    );
+  });
+
+  it('extends request timeouts beyond the configurable backend test budget', async () => {
+    await systemConfigApi.testNotificationChannel({
+      channel: 'custom',
+      items: [
+        {
+          key: 'CUSTOM_WEBHOOK_URLS',
+          value: 'https://first.example/hook, https://second.example/hook',
+        },
+      ],
+      timeoutSeconds: 30,
+    });
+
+    expect(post).toHaveBeenLastCalledWith(
+      '/api/v1/system/config/notification/test-channel',
+      expect.any(Object),
+      { timeout: 75_000 },
+    );
+
+    await systemConfigApi.discoverLLMChannelModels({
+      name: 'openai',
+      protocol: 'openai',
+      models: ['gpt-4o-mini'],
+      timeoutSeconds: 10,
+    });
+
+    expect(post).toHaveBeenLastCalledWith(
+      '/api/v1/system/config/llm/discover-models',
+      expect.any(Object),
+      { timeout: 25_000 },
     );
   });
 
@@ -105,6 +139,7 @@ describe('systemConfigApi', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/v1/system/config/llm/test-channel',
       expect.objectContaining({ api_surface: 'responses' }),
+      { timeout: 35_000 },
     );
   });
 
@@ -152,6 +187,7 @@ describe('systemConfigApi', () => {
         content: 'world',
         timeout_seconds: 7,
       },
+      { timeout: 22_000 },
     );
     expect(result.latencyMs).toBe(15);
     expect(result.attempts[0].errorCode).toBeNull();
@@ -389,6 +425,7 @@ describe('systemConfigApi', () => {
         title: 'DSA Notification Test',
         content: 'This is a test notification message from DSA Web Settings.',
       }),
+      { timeout: 35_000 },
     );
 
     const validationError = new SystemConfigValidationError('Invalid item', []);

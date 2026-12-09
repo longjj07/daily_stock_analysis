@@ -112,6 +112,10 @@ describe('API error and stocksApi localization', () => {
         expectedTitle: 'Upstream Request Timed Out',
       },
       {
+        error: { response: { status: 504, data: { error: 'analysis_timeout' } } },
+        expectedTitle: 'Analysis Timed Out',
+      },
+      {
         error: { response: { status: 502, statusText: 'Bad Gateway' } },
         expectedTitle: 'Server Cannot Reach External Services',
       },

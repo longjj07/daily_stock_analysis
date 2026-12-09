@@ -37,7 +37,7 @@ Content-Type: application/json
 ```
 
 - 异步：返回 202 + `task_id`，再 `GET /api/v1/analysis/status/{task_id}` 直到 `status: completed`。完成报告在 `result.report`（`TaskStatus.result` 是 `AnalysisResultResponse`），不要读响应根上的 `report`。
-- 不要在同步超时后改发异步重跑。同步超时后服务端 `_handle_sync_analysis` 仍会继续跑且不进 `TaskQueue`，再发 `async_mode: true` 会绕过队列去重，造成重复 LLM 费用与推送。
+- 不要在同步超时后改发异步重跑。客户端 HTTP 超时通常短于服务端同步时限（`PER_STOCK_TIMEOUT_SECONDS`，默认 300 秒），超时后本次同步分析仍会继续运行到服务端时限，且不进 `TaskQueue`，再发 `async_mode: true` 会绕过队列去重，造成重复 LLM 费用与推送。服务端自身超时返回 504 `analysis_timeout` 并取消本次分析。
 - 仅当 HTTP 超时 ≥300 秒且用户在等单次结果时，才用 `async_mode: false`。同步响应的报告在根级 `report`。
 - 健康检查：`GET /api/health`。
 - 问股 Agent（需 `AGENT_MODE=true`）：`POST /api/v1/agent/chat`。

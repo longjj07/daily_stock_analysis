@@ -21,6 +21,8 @@ import copy
 import json
 import logging
 import re
+import threading
+import time
 import unicodedata
 import uuid
 from datetime import datetime
@@ -67,6 +69,10 @@ from src.core.market_review_lock import (
 )
 from src.core.market_review_runtime import (
     build_market_review_runtime as _runtime_build_market_review_runtime,
+)
+from src.core.stock_execution_context import (
+    StockCancellationToken,
+    set_current_stock_cancellation,
 )
 from src.analysis_context_pack_overview import (
     extract_analysis_context_pack_overview,
@@ -357,6 +363,7 @@ def _resolve_analysis_input(raw_value: str):
         400: {"description": "请求参数错误", "model": ErrorResponse},
         409: {"description": "股票正在分析中，拒绝重复提交", "model": DuplicateTaskErrorResponse},
         500: {"description": "分析失败", "model": ErrorResponse},
+        504: {"description": "同步分析超时", "model": ErrorResponse},
     },
     summary="触发股票分析",
     description="启动 AI 智能分析任务，支持同步和异步模式。异步模式下相同股票代码不允许重复提交。"
@@ -463,7 +470,12 @@ def trigger_analysis(
             code, target = rejected_entries[0]
             reason = target.unsupported_reason or f"不支持的目标: {code}"
             raise api_error(400, "validation_error", reason)
-        return _handle_sync_analysis(stock_codes[0], request, analysis_target=unique_targets[0] if unique_targets else None)
+        return _handle_sync_analysis(
+            stock_codes[0],
+            request,
+            analysis_target=unique_targets[0] if unique_targets else None,
+            config=config,
+        )
 
     # Async mode submits one task per stock.
     return _handle_async_analysis_batch(stock_codes, request, analysis_targets=unique_targets, rejected_entries=rejected_entries)
@@ -601,21 +613,90 @@ def _handle_async_analysis_batch(
     )
 
 
+def _sync_analysis_timeout_seconds(config: Optional[Config]) -> float:
+    """Resolve the sync-analysis deadline from the per-stock budget (0 disables it)."""
+    raw = getattr(config, "per_stock_timeout_seconds", 0) if config is not None else 0
+    try:
+        return max(0.0, float(raw or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _handle_sync_analysis(
     stock_code: str,
     request: AnalyzeRequest,
     analysis_target: Optional[Any] = None,
+    config: Optional[Config] = None,
 ) -> AnalysisResultResponse:
     """
     处理同步分析请求
-    
+
     直接执行分析，等待完成后返回结果
     """
+    timeout_seconds = _sync_analysis_timeout_seconds(config)
+    if timeout_seconds <= 0:
+        return _execute_sync_analysis(stock_code, request, analysis_target=analysis_target)
+    return _execute_sync_analysis_with_deadline(
+        stock_code,
+        request,
+        analysis_target=analysis_target,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _execute_sync_analysis_with_deadline(
+    stock_code: str,
+    request: AnalyzeRequest,
+    *,
+    analysis_target: Optional[Any],
+    timeout_seconds: float,
+) -> AnalysisResultResponse:
+    """Run the sync analysis in a worker thread and cancel it at the deadline."""
+    token = StockCancellationToken(time.monotonic() + timeout_seconds)
+    outcome: Dict[str, Any] = {}
+
+    def _worker() -> None:
+        set_current_stock_cancellation(token)
+        try:
+            outcome["result"] = _execute_sync_analysis(
+                stock_code, request, analysis_target=analysis_target
+            )
+        except BaseException as exc:  # re-raised in the request thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_worker, name=f"sync-analysis-{stock_code}", daemon=True)
+    worker.start()
+    worker.join(timeout_seconds)
+
+    if worker.is_alive():
+        token.cancel()
+        logger.warning(
+            "Sync analysis for %s exceeded the %.0fs deadline; returning 504",
+            stock_code,
+            timeout_seconds,
+        )
+        raise api_error(
+            504,
+            "analysis_timeout",
+            f"同步分析超过 {int(timeout_seconds)} 秒仍未完成，请改用异步模式（async_mode=true）或调大 PER_STOCK_TIMEOUT_SECONDS",
+        )
+
+    error = outcome.get("error")
+    if error is not None:
+        raise error
+    return outcome["result"]
+
+
+def _execute_sync_analysis(
+    stock_code: str,
+    request: AnalyzeRequest,
+    analysis_target: Optional[Any] = None,
+) -> AnalysisResultResponse:
     import uuid
     from src.services.analysis_service import AnalysisService
-    
+
     query_id = uuid.uuid4().hex
-    
+
     try:
         service = AnalysisService()
         result = service.analyze_stock(

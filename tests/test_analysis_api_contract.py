@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1862,6 +1863,43 @@ class AnalysisApiContractTestCase(unittest.TestCase):
             "raw_result",
             result.report["details"]["raw_result"],
         )
+
+    def test_handle_sync_analysis_returns_504_when_deadline_expires(self) -> None:
+        if _handle_sync_analysis is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_analyze_stock(**kwargs):
+            entered.set()
+            release.wait(5)
+            return None
+
+        service_instance = MagicMock()
+        service_instance.analyze_stock.side_effect = fake_analyze_stock
+        service_instance.last_error = "analysis cancelled"
+
+        try:
+            with patch("src.services.analysis_service.AnalysisService", return_value=service_instance):
+                with self.assertRaises(Exception) as ctx:
+                    _handle_sync_analysis(
+                        "600519",
+                        SimpleNamespace(
+                            report_type="detailed",
+                            force_refresh=False,
+                            notify=True,
+                            skills=None,
+                            analysis_phase="auto",
+                        ),
+                        config=SimpleNamespace(per_stock_timeout_seconds=0.1),
+                    )
+        finally:
+            release.set()
+
+        self.assertTrue(entered.is_set())
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(ctx.exception.detail["error"], "analysis_timeout")
 
     def test_build_analysis_response_localizes_placeholder_stock_name_for_english(self) -> None:
         service = AnalysisService()

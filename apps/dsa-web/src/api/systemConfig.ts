@@ -71,6 +71,37 @@ export class SystemConfigConflictError extends Error {
   }
 }
 
+const DEFAULT_CHANNEL_TEST_TIMEOUT_SECONDS = 20;
+const CHANNEL_TEST_TIMEOUT_MARGIN_MS = 15_000;
+const LLM_TEST_MIN_CALL_TIMEOUT_SECONDS = 5;
+const LLM_CAPABILITY_MAX_CALL_TIMEOUT_SECONDS = 10;
+
+/**
+ * The request timeout must outlive the backend budget, otherwise the browser
+ * aborts a test the server would still complete.
+ */
+function channelTestRequestTimeoutMs(timeoutSeconds: number | undefined, callCount = 1): number {
+  const perCallSeconds = timeoutSeconds ?? DEFAULT_CHANNEL_TEST_TIMEOUT_SECONDS;
+  return Math.max(0, perCallSeconds) * Math.max(1, callCount) * 1000 + CHANNEL_TEST_TIMEOUT_MARGIN_MS;
+}
+
+function llmTestRequestTimeoutMs(payload: TestLLMChannelRequest): number {
+  const requested = payload.timeoutSeconds ?? DEFAULT_CHANNEL_TEST_TIMEOUT_SECONDS;
+  // Backend floors the base call at 5s and caps each capability check at 10s.
+  const baseCallSeconds = Math.max(LLM_TEST_MIN_CALL_TIMEOUT_SECONDS, requested);
+  const capabilityCallSeconds = Math.min(baseCallSeconds, LLM_CAPABILITY_MAX_CALL_TIMEOUT_SECONDS);
+  const capabilityCalls = payload.capabilityChecks?.length ?? 0;
+  return Math.ceil(baseCallSeconds * 1000 + capabilityCalls * capabilityCallSeconds * 1000)
+    + CHANNEL_TEST_TIMEOUT_MARGIN_MS;
+}
+
+function notificationTestCallCount(payload: TestNotificationChannelRequest): number {
+  if (payload.channel !== 'custom') return 1;
+  const webhookItem = (payload.items || []).find((item) => item.key === 'CUSTOM_WEBHOOK_URLS');
+  const urlCount = (webhookItem?.value || '').split(',').filter((url) => url.trim()).length;
+  return Math.max(1, urlCount);
+}
+
 function toSnakeUpdatePayload(payload: UpdateSystemConfigRequest): Record<string, unknown> {
   return {
     config_version: payload.configVersion,
@@ -291,6 +322,7 @@ export const systemConfigApi = {
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/system/config/llm/test-channel',
       toSnakeTestChannelPayload(payload),
+      { timeout: llmTestRequestTimeoutMs(payload) },
     );
     return toCamelCase<TestLLMChannelResponse>(response.data);
   },
@@ -299,6 +331,7 @@ export const systemConfigApi = {
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/system/config/notification/test-channel',
       toSnakeNotificationTestPayload(payload),
+      { timeout: channelTestRequestTimeoutMs(payload.timeoutSeconds, notificationTestCallCount(payload)) },
     );
     return toCamelCase<TestNotificationChannelResponse>(response.data);
   },
@@ -309,6 +342,11 @@ export const systemConfigApi = {
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/system/config/llm/discover-models',
       toSnakeDiscoverModelsPayload(payload),
+      {
+        timeout: channelTestRequestTimeoutMs(
+          Math.max(LLM_TEST_MIN_CALL_TIMEOUT_SECONDS, payload.timeoutSeconds ?? DEFAULT_CHANNEL_TEST_TIMEOUT_SECONDS),
+        ),
+      },
     );
     return toCamelCase<DiscoverLLMChannelModelsResponse>(response.data);
   },
