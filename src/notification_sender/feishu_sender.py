@@ -496,6 +496,29 @@ class FeishuSender:
         lines = content.split("\n")
         metadata = cls._card_metadata_lines(content)
 
+        if re.search(r"^\[dsa-market-region\]:\s*#\s*\([a-z]{2}\)\s*$", content, re.MULTILINE):
+            # Single-market recap: one fold with the market label and the whole body.
+            label = ""
+            for line in metadata:
+                heading = re.match(r"^#{1,3}\s+(.+?)\s*$", line)
+                if not heading:
+                    continue
+                candidate = re.sub(r"^\d{4}-\d{2}-\d{2}\s*", "", heading[1].strip()).strip()
+                if (
+                    candidate
+                    and "🎯" not in candidate
+                    and re.search(r"(?:大盘复盘|Market Recap|시황 리뷰)\s*$", candidate)
+                ):
+                    label = candidate
+                    break
+            body = "\n".join(
+                line for i, line in enumerate(lines)
+                if not re.match(r"^\[dsa-market-region\]:", metadata[i])
+                and not re.match(r"^#\s+.*🎯", metadata[i])
+            ).strip()
+            if body:
+                return "", [(cls._fold_title(label or "大盘复盘", body), body)]
+
         market_starts: list[tuple[int, str]] = []
         for i, line in enumerate(metadata):
             match = re.match(r"^#\s+(.+?)\s*$", line)

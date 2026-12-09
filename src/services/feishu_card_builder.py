@@ -560,6 +560,22 @@ def _build_market_review_elements(
 
 _MARKET_H1_RE = re.compile(r"^#\s+(.+?)\s*$")
 _MARKET_RECAP_SUFFIX_RE = re.compile(r"(?:大盘复盘|Market Recap)\s*$")
+_MARKET_REGION_MARKER_RE = re.compile(
+    r"^\[dsa-market-region\]:\s*#\s*\(([a-z]{2})\)\s*$", re.MULTILINE
+)
+
+
+def _single_market_review_label(markdown_text: str, language: str) -> str:
+    """Localized market heading for a single-market recap, from its region marker."""
+    match = _MARKET_REGION_MARKER_RE.search(markdown_text or "")
+    if not match:
+        return ""
+    try:
+        from src.core.market_review import _get_market_review_market_heading
+
+        return _get_market_review_market_heading(language, match.group(1))
+    except Exception:  # noqa: BLE001 - the fold label is cosmetic
+        return ""
 
 
 def _split_market_review_segments(markdown_text: str) -> List[Tuple[str, str]]:
@@ -659,6 +675,11 @@ def _market_review_folds(mv: Any, ui: Dict[str, str], stamp: str) -> List[Dict[s
 
     elements = _build_market_review_elements(mv, ui, nest_summary=False)
     target = _strip_date_prefix(str(getattr(mv, "title", "") or "")) or "大盘复盘"
+    market_label = _single_market_review_label(
+        summary, getattr(mv, "report_language", "zh")
+    )
+    if market_label:
+        target = market_label
     return [_target_panel(f"{target} · {stamp}", elements)]
 
 
